@@ -54,4 +54,4 @@ These constants in `main.py` control the app's behavior:
 
 ## 🔊 Custom Sounds
 
-Drop `.mp3` files into `app/sounds/` — the app picks them up automatically and plays them in alphabetical order.
+Drop `.mp3` files into `app/sounds/` — the app picks them up automatically and plays them in alphabetical order!
