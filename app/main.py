@@ -1,9 +1,12 @@
+import argparse
+import json
 import cv2
 import mediapipe as mp
 import numpy as np
 import time
 import os
 import subprocess
+import sys
 from glob import glob
 
 WINDOW_NAME = "Posture Detection"
@@ -29,6 +32,91 @@ SHOULDER_SPREAD_THRESHOLD = 0.12
 # Track audio playback process
 audio_process = None
 sound_index = 0
+
+PHONE_CAMERA_NAMES = ("iphone", "ipad", "continuity")
+
+
+def list_macos_cameras():
+    """Camera names from System Settings, in roughly the same order as OpenCV indices."""
+    if sys.platform != "darwin":
+        return []
+    try:
+        raw = subprocess.check_output(
+            ["system_profiler", "SPCameraDataType", "-json"],
+            text=True,
+        )
+        data = json.loads(raw)
+        return [item.get("_name", "Unknown") for item in data.get("SPCameraDataType", [])]
+    except (OSError, subprocess.CalledProcessError, json.JSONDecodeError, TypeError):
+        return []
+
+
+def is_phone_camera(name):
+    lower = name.lower()
+    return any(part in lower for part in PHONE_CAMERA_NAMES)
+
+
+def video_backend():
+    if sys.platform == "darwin":
+        return cv2.CAP_AVFOUNDATION
+    return cv2.CAP_ANY
+
+
+def camera_delivers_frames(cap, attempts=8):
+    for _ in range(attempts):
+        ret, frame = cap.read()
+        if ret and frame is not None and frame.size > 0:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def open_webcam(camera_index=None):
+    """
+    Open a camera that actually delivers frames.
+
+    On macOS, camera 0 is often an iPhone via Continuity Camera. That pops a
+    permission prompt on the phone and then fails to grab frames if you deny it.
+    Prefer the Mac's built-in camera unless --camera is given.
+    """
+    backend = video_backend()
+    names = list_macos_cameras()
+    if names:
+        print("Cameras found:")
+        for i, name in enumerate(names):
+            skipped = " (iPhone/Continuity, skipped)" if is_phone_camera(name) else ""
+            print(f"  [{i}] {name}{skipped}")
+
+    if camera_index is not None:
+        candidates = [camera_index]
+    elif names:
+        candidates = [i for i, name in enumerate(names) if not is_phone_camera(name)]
+        if not candidates:
+            raise RuntimeError(
+                "Only iPhone/Continuity cameras were found. Plug in / enable the "
+                "Mac camera, or pass --camera 0 to use the iPhone anyway."
+            )
+    elif sys.platform == "darwin":
+        # iPhone is usually index 0 when Continuity Camera is on; try the Mac next.
+        candidates = [1, 2, 3, 0]
+    else:
+        candidates = [0, 1, 2, 3]
+
+    for index in candidates:
+        cap = cv2.VideoCapture(index, backend)
+        if not cap.isOpened():
+            cap.release()
+            continue
+        if camera_delivers_frames(cap):
+            label = names[index] if index < len(names) else f"index {index}"
+            print(f"Using camera {index}: {label}")
+            return cap
+        cap.release()
+
+    raise RuntimeError(
+        "Could not open a working webcam. If you want the iPhone camera, unlock "
+        "it and allow Camera access, or pass --camera N after checking the list above."
+    )
 
 
 def load_sounds(sounds_dir):
@@ -133,6 +221,16 @@ def draw_landmarks(frame, landmarks):
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Real-time posture detection")
+    parser.add_argument(
+        "--camera",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Camera index. Default: Mac built-in camera (skips iPhone Continuity Camera).",
+    )
+    args = parser.parse_args()
+
     # Get model path
     script_dir = os.path.dirname(os.path.abspath(__file__))
     model_path = os.path.join(script_dir, "pose_landmarker_lite.task")
@@ -160,10 +258,7 @@ def main():
 
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
 
-    cap = cv2.VideoCapture(0)
-
-    if not cap.isOpened():
-        raise RuntimeError("Could not open webcam")
+    cap = open_webcam(args.camera)
 
     print("Posture detection started. Sit sideways to the camera. Press 'q' to quit.")
 
@@ -185,11 +280,17 @@ def main():
     alerted_this_streak = False
     last_alert_time = 0
 
+    consecutive_failures = 0
+
     while True:
         ret, frame = cap.read()
         if not ret:
-            print("Failed to grab frame")
-            break
+            consecutive_failures += 1
+            if consecutive_failures >= 10:
+                print("Failed to grab frame")
+                break
+            continue
+        consecutive_failures = 0
 
         # Convert BGR to RGB for MediaPipe
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
